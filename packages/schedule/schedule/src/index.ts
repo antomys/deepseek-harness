@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import z from '@deepseek-ai/schemastery'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { RemoteError, TypertRemoteService, Remote } from '@deepseek-ai/dsh-typert-protocol'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
@@ -21,8 +21,8 @@ import {
 import type {
   ScheduleCatalogEntry, ScheduleCreateRequest, ScheduleDeleteInactiveResult, ScheduleDeliveryHistoryRequest,
   ScheduleDeliveryHistoryResult, ScheduleEditRequest, ScheduleEditResult, ScheduleListRequest,
-  ScheduleListResult, SchedulePatch, ScheduleRecord, ScheduleRunRequest, ScheduleRunResult, ScheduleSessionCreateSpec,
-  ScheduleTarget, ScheduleTargetRequest, ScheduleViewRequest, ScheduleViewResult,
+  ScheduleListResult, ScheduleModelSelection, SchedulePatch, ScheduleRecord, ScheduleRunRequest, ScheduleRunResult,
+  ScheduleSessionCreateSpec, ScheduleTarget, ScheduleTargetRequest, ScheduleViewRequest, ScheduleViewResult,
 } from './types.ts'
 export type * from './client.ts'
 export { scheduleDomain } from './storage.ts'
@@ -174,6 +174,46 @@ function createSpec(spec: ScheduleSessionCreateSpec | undefined): ScheduleSessio
 }
 
 /**
+ * Validate a requested model the way explicit subagent selection does: the provider must be registered and the live
+ * adapter must resolve the exact model and effort.
+ * @param llm - Host LLM runtime, when one is mounted.
+ * @param request - Requested model selection.
+ * @param signal - Cancellation of the adapter's model lookup.
+ * @returns The selection without absent members.
+ */
+async function validatedModel(
+  llm: Context['llm'] | undefined, request: ScheduleModelSelection, signal?: AbortSignal,
+): Promise<ScheduleModelSelection> {
+  const { provider, model, reasoningEffort } = request
+  if (provider === '' || model === '' || reasoningEffort === '') {
+    throw new ScheduleInputError('invalid_rule', 'model provider, model, and reasoningEffort must be non-empty when present.')
+  }
+  if (llm === undefined) throw new ScheduleInputError('invalid_rule', 'This Host has no LLM runtime to validate a model.')
+  const providers = llm.listProviders().map(info => info.id)
+  if (!providers.includes(provider)) {
+    throw new ScheduleInputError('invalid_rule',
+      `LLM provider "${provider}" is not registered; available providers: ${providers.join(', ') || '(none)'}.`)
+  }
+  try {
+    await llm.resolveCallConfig({
+      provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(reasoningEffort) }),
+    }, signal)
+  } catch (error: unknown) {
+    signal?.throwIfAborted()
+    throw new ScheduleInputError('invalid_rule',
+      `model "${provider}/${model}" is unavailable: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+  }
+  return { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+}
+
+/** A model applies only to a Session that delivery opens, never to an existing Session. */
+function requireModelTarget(model: ScheduleModelSelection | undefined, target: ScheduleTarget): void {
+  if (model !== undefined && target.kind === 'session') {
+    throw new ScheduleInputError('invalid_rule', 'model requires a new or new_once target; clear it with model: null.')
+  }
+}
+
+/**
  * Add the acting Session and the existing or reserved target Session to the involved Sessions.
  * @param actorSessionId - Session of the acting Agent, or undefined for a human caller.
  * @param target - Destination after the change.
@@ -205,9 +245,11 @@ function revisedTask(
   let status = current.status
   if (patch.active === false) status = 'paused'
   else if (patch.active === true || changedRule && current.status === 'ended') status = 'active'
-  const { pendingDelivery, ...kept } = current
+  const { pendingDelivery, model: currentModel, ...kept } = current
+  const model = patch.model === undefined ? currentModel : patch.model ?? undefined
+  requireModelTarget(model, nextTarget)
   return scheduleTaskSchema.parse({
-    ...kept, record, target: nextTarget,
+    ...kept, record, target: nextTarget, ...(model === undefined ? {} : { model }),
     involvedSessionIds: involved(actorSessionId, nextTarget, current.involvedSessionIds), status, updatedAt,
     ...(pendingDelivery === undefined || changedRule || retargeted ? {} : { pendingDelivery }),
   })
@@ -387,6 +429,8 @@ export class ScheduleService extends TypertRemoteService {
     const now = Date.now()
     const record = createScheduleRecord(id, request.title, request.prompt, request.timing, now)
     const target = await this.resolveTarget(request.target ?? { kind: 'new_once' }, signal)
+    requireModelTarget(request.model, target)
+    const model = request.model === undefined ? undefined : await validatedModel(this.ctx.get('llm'), request.model, signal)
     return this.serialize(async () => {
       const domain = await this.getDomain()
       signal?.throwIfAborted()
@@ -394,7 +438,8 @@ export class ScheduleService extends TypertRemoteService {
       signal?.throwIfAborted()
       const createdAt = new Date(now).toISOString()
       const task = scheduleTaskSchema.parse({
-        record, target, involvedSessionIds: involved(actorSessionId, target, []), status: 'active',
+        record, target, ...(model === undefined ? {} : { model }),
+        involvedSessionIds: involved(actorSessionId, target, []), status: 'active',
         createdAt, updatedAt: createdAt,
         deliveryHistory: { records: [], earlierRecordsUnavailable: false, earlierRecordsPruned: false },
       })
@@ -563,6 +608,9 @@ export class ScheduleService extends TypertRemoteService {
     const target = request.action === 'update' && request.patch.target !== undefined
       ? await this.resolveTarget(request.patch.target, signal)
       : undefined
+    const model = request.action === 'update' && request.patch.model !== undefined && request.patch.model !== null
+      ? await validatedModel(this.ctx.get('llm'), request.patch.model, signal)
+      : undefined
     return this.serialize<ScheduleEditResult>(async () => {
       const tasks = (await this.getDomain()).table('tasks')
       signal?.throwIfAborted()
@@ -583,7 +631,8 @@ export class ScheduleService extends TypertRemoteService {
         await this.validateTarget(effectiveTarget, signal)
         signal?.throwIfAborted()
       }
-      const task = revisedTask(current, request.patch, target, actorSessionId, Date.now())
+      const patch = model === undefined ? request.patch : { ...request.patch, model }
+      const task = revisedTask(current, patch, target, actorSessionId, Date.now())
       await tasks.put(request.id, task)
       this.emitChanged()
       this.runtime?.requestDrive()
@@ -689,6 +738,7 @@ export class ScheduleService extends TypertRemoteService {
     return {
       ...task.record,
       target: task.target,
+      ...(task.model === undefined ? {} : { model: task.model }),
       involvedSessionIds: [...task.involvedSessionIds],
       status: task.status,
       ...(task.createdAt === undefined ? {} : { createdAt: task.createdAt }),

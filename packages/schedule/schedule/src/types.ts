@@ -349,6 +349,16 @@ export interface ScheduleSessionCreateSpec {
   readonly agentPreset?: string
 }
 
+/** Model route applied to the Session that a `new` or `new_once` delivery opens. */
+export interface ScheduleModelSelection {
+  /** Registered LLM provider id. */
+  readonly provider: string
+  /** Provider-owned model id. */
+  readonly model: string
+  /** Adapter-owned reasoning effort; omission uses the model's default. */
+  readonly reasoningEffort?: string
+}
+
 /** Stored delivery destination; it is independent of the Session that manages the task. */
 export type ScheduleTarget =
   | {
@@ -452,6 +462,8 @@ export type ScheduleDeliveryHistoryResult = ScheduleDeliveryHistoryPage | Schedu
 export type ScheduleCatalogEntry = ScheduleRecord & {
   /** Destination of the next delivery. */
   readonly target: ScheduleTarget
+  /** Model selected in the Session that each delivery opens; absent means the Session's own default. */
+  readonly model?: ScheduleModelSelection
   /**
    * Sessions told about later changes while their Agent is live: the creating and editing Agent Sessions and each
    * existing or reserved target Session. Sessions created by a `new` target are excluded.
@@ -484,6 +496,8 @@ export interface ScheduleCreateRequest {
   readonly timing: ScheduleTiming
   /** Delivery destination; omission creates one Session at first delivery and reuses it. */
   readonly target?: ScheduleTargetRequest
+  /** Model for the Session each delivery opens; requires a `new` or `new_once` target. */
+  readonly model?: ScheduleModelSelection
 }
 
 /** Host-wide task list request. */
@@ -537,6 +551,8 @@ export interface SchedulePatch {
   readonly timing?: ScheduleTiming
   /** Replacement destination. */
   readonly target?: ScheduleTargetRequest
+  /** Replacement model for the Session each delivery opens; `null` clears it. */
+  readonly model?: ScheduleModelSelection | null
   /** `false` pauses the task; `true` resumes a recurrence from its first future occurrence. */
   readonly active?: boolean
 }

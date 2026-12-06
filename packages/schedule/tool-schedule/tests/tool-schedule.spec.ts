@@ -35,7 +35,7 @@ const INTERNAL_ERROR = { code: 'internal_error', message: 'The schedule operatio
 const TWO_LINES = { code: 'invalid_rule', message: 'rrule must contain one DTSTART line followed by one RRULE line.' }
 const DELETE_ONLY = { code: 'invalid_selector', message: 'delete accepts only id, action, and expectedUpdatedAt.' }
 const UPDATE_FIELD = {
-  code: 'invalid_selector', message: 'update requires at least one of title, prompt, rrule, target, or active.',
+  code: 'invalid_selector', message: 'update requires at least one of title, prompt, rrule, target, model, or active.',
 }
 
 const tests: Awaited<ReturnType<typeof harness>>[] = []
@@ -345,6 +345,30 @@ describe('Schedule model tools', () => {
     expect(task.target).toEqual({ kind: 'new', create: { cwd: '/work', agentPreset: 'research' } })
     const bare = await createTask(await setup(), { target: 'new' })
     expect(bare.target).toEqual({ kind: 'new', create: {} })
+  })
+
+  it('creates, reports, changes, and clears a validated task model', async () => {
+    const llm = {
+      listProviders: () => [{ id: 'claude-code-oauth' }],
+      resolveCallConfig: vi.fn(async (config: { model: string }) => {
+        if (config.model !== 'claude-haiku-5-5') throw new Error(`unknown model "${config.model}"`)
+        return config
+      }),
+    }
+    const test = await setup({ onContext: ctx => ctx.provide('llm', llm as never) })
+    const haiku = { provider: 'claude-code-oauth', model: 'claude-haiku-5-5', reasoningEffort: 'low' }
+    const task = await createTask(test, { target: 'new', model: haiku })
+    expect(task).toMatchObject({ target: { kind: 'new' }, model: haiku })
+    expect(await call(test, 'schedule_view', { id: task.id })).toMatchObject({ model: haiku })
+    expect(await call(test, 'schedule_list', {})).toMatchObject({ items: [{ model: haiku }] })
+    expect(await call(test, 'schedule_edit', { id: task.id, action: 'update', model: { provider: 'claude-code-oauth', model: 'gpt-x' } }))
+      .toEqual({ code: 'invalid_rule', message: 'model "claude-code-oauth/gpt-x" is unavailable: unknown model "gpt-x"' })
+    expect(await call(test, 'schedule_create', { ...TASK, model: haiku })).toEqual({
+      code: 'invalid_rule', message: 'model requires a new or new_once target; clear it with model: null.',
+    })
+    const cleared = await call(test, 'schedule_edit', { id: task.id, action: 'update', model: null })
+    expect(cleared).not.toHaveProperty('model')
+    expect(await call(test, 'schedule_edit', { id: task.id, action: 'delete', model: null })).toEqual(DELETE_ONLY)
   })
 
   it.each([

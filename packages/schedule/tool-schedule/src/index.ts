@@ -73,6 +73,16 @@ const TARGET_SCHEMA = {
   ],
 } as const
 
+const MODEL_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    provider: { type: 'string', required: true },
+    model: { type: 'string', required: true },
+    reasoningEffort: { type: 'string' },
+  },
+} as const
+
 const DELIVERY_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -93,6 +103,7 @@ const TASK_PROPERTIES = {
     scheduledAt: { type: 'string', required: true },
     scheduledAtLocal: { type: 'string', required: true },
     target: { ...TARGET_SCHEMA, required: true },
+    model: MODEL_SCHEMA,
     status: { type: 'string', required: true, enum: ['active', 'paused', 'ended'] },
     updatedAt: { type: 'string' },
     lastDelivery: DELIVERY_SCHEMA,
@@ -249,7 +260,10 @@ function targetHelp(newSessionIntervalSeconds: number): string {
 }
 
 /** Edit parameters that only an update accepts. */
-const PATCH_FIELDS = ['title', 'prompt', 'rrule', 'target', 'active'] as const
+const PATCH_FIELDS = ['title', 'prompt', 'rrule', 'target', 'model', 'active'] as const
+
+const MODEL_HELP = 'Model for the sessions that deliveries open: provider and model ids as list_subagent_models reports '
+  + 'them, and an optional reasoningEffort. Only new_once and new targets accept it; omission uses the default model.'
 
 /** Deterministic model content for every canonical Schedule value. */
 function renderValue(_args: unknown, value: unknown): ContentBlock[] {
@@ -259,7 +273,7 @@ function renderValue(_args: unknown, value: unknown): ContentBlock[] {
 }
 
 /** Authoritative timing and management fields, without Host delivery bookkeeping. */
-type ModelTask = ScheduleRecord & Pick<ScheduleCatalogEntry, 'target' | 'status' | 'updatedAt'> & {
+type ModelTask = ScheduleRecord & Pick<ScheduleCatalogEntry, 'target' | 'model' | 'status' | 'updatedAt'> & {
   readonly scheduledAtLocal: string
   readonly lastDelivery?: Pick<ScheduleDeliveryReceipt, 'scheduledAt' | 'deliveredAt' | 'targetSessionId'>
 }
@@ -380,11 +394,13 @@ function registerScheduleTools(ctx: Context): void {
       prompt: { type: 'string', required: true, description: 'Instruction delivered at each occurrence.' },
       rrule: { type: 'string', required: true, description: RRULE_HELP },
       target: { type: 'string', required: true, enum: TARGET_CHOICES, description: targetDescription },
+      model: { ...MODEL_SCHEMA, description: MODEL_HELP },
     },
     output: { schema: CREATE_OUTPUT_SCHEMA, render: renderValue },
     execute(args, exec) {
       return runForCaller(exec, CREATE_ERRORS, agent => ctx.schedule.create({
         title: args.title, prompt: args.prompt, timing: { kind: 'rrule', rrule: args.rrule }, target: targetFor(agent, args.target),
+        ...(args.model === undefined ? {} : { model: args.model }),
       }, agent.session.id, exec.signal).then(modelTask))
     },
     presentCall: args => present('Create scheduled task', 'other', args.title),
@@ -448,6 +464,7 @@ function registerScheduleTools(ctx: Context): void {
       target: { type: 'string', enum: TARGET_CHOICES, description: 'Omit to retain the destination and its creation settings. '
         + 'Providing target replaces them; new_once reserves a different Session. New targets capture this Session\'s '
         + 'working directory and preset. Choices are the same as schedule_create.' },
+      model: { oneOf: [MODEL_SCHEMA, { type: 'null' }], description: `New model; null clears it. ${MODEL_HELP}` },
       active: { type: 'boolean', description: 'false pauses the task; true resumes only if its timing has a future occurrence. '
         + 'Otherwise provide a new rrule.' },
       expectedUpdatedAt: {
@@ -473,10 +490,11 @@ function registerScheduleTools(ctx: Context): void {
             ...(args.prompt === undefined ? {} : { prompt: args.prompt }),
             ...(args.rrule === undefined ? {} : { timing: { kind: 'rrule' as const, rrule: args.rrule } }),
             ...(args.target === undefined ? {} : { target: targetFor(agent, args.target) }),
+            ...(args.model === undefined ? {} : { model: args.model }),
             ...(args.active === undefined ? {} : { active: args.active }),
           }
           if (Object.keys(patch).length === 0) {
-            throw new ScheduleInputError('invalid_selector', 'update requires at least one of title, prompt, rrule, target, or active.')
+            throw new ScheduleInputError('invalid_selector', 'update requires at least one of title, prompt, rrule, target, model, or active.')
           }
           request = { id, action: 'update', patch, ...expected }
         }

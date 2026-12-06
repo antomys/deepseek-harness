@@ -48,6 +48,12 @@ const createSpecSchema = z.object({
   agentPreset: z.string().min(1).exactOptional(),
 }).strict()
 
+const modelSchema = z.object({
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  reasoningEffort: z.string().min(1).exactOptional(),
+}).strict()
+
 const targetSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('session'), sessionId: sessionIdSchema }).strict(),
   z.object({ kind: z.literal('new_once'), sessionId: sessionIdSchema.optional(), create: createSpecSchema.default({}) }).strict(),
@@ -68,6 +74,7 @@ export const scheduleTaskSchema = z.object({
   record: recordSchema,
   sessionId: z.unknown().optional(),
   target: targetSchema.optional(),
+  model: modelSchema.optional(),
   involvedSessionIds: z.array(sessionIdSchema).optional(),
   status: z.enum(['active', 'paused', 'ended', 'inactive']).default('active'),
   createdAt: instantSchema.optional(),
