@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { allowAllAccess, bindSnapshotSelector, contextMenuHook, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import type { ScheduleId, ScheduleCatalogEntry, ScheduleRecord } from '@deepseek-ai/dsh-schedule/client'
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { WorkspaceId, WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
@@ -50,7 +51,11 @@ const t = makeTranslate(en)
 function hostActions(overrides: Partial<HostTaskActions> = {}): HostTaskActions {
   return {
     edit: vi.fn<HostTaskActions['edit']>(async () => 'saved'), run: vi.fn<HostTaskActions['run']>(async () => 'queued'),
-    loadNewSessionInterval: vi.fn<HostTaskActions['loadNewSessionInterval']>(async () => 7200), ...overrides,
+    loadNewSessionInterval: vi.fn<HostTaskActions['loadNewSessionInterval']>(async () => 7200),
+    loadModelCatalog: vi.fn<HostTaskActions['loadModelCatalog']>(async () => ({
+      default: { provider: 'deepseek', model: 'deepseek-chat' }, routableProviders: [], groups: [], failures: [],
+    })),
+    ...overrides,
   }
 }
 
@@ -120,6 +125,16 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
 describe('Host task editor on the existing manager', () => {
+  it('shows the model a delivery runs on, or the default when the task names none', async () => {
+    const withModel = { ...task, model: { provider: 'claude-code-oauth', model: 'claude-haiku-5-5', reasoningEffort: 'low' } }
+    const h = mount([withModel])
+    const detail = openEdit()
+    await act(async () => { await Promise.resolve() })
+    expect(within(detail).getByText('claude-code-oauth/claude-haiku-5-5 · low')).toBeTruthy()
+    h.update([task])
+    expect(within(screen.getByRole('complementary')).getByText(en['host.modelDefault'])).toBeTruthy()
+  })
+
   it('keeps existing and new drafts when navigating through the shared editor', () => {
     mount()
     const detail = openEdit()
@@ -750,19 +765,30 @@ describe('Host task editor on the existing manager', () => {
       expectedUpdatedAt: newer.updatedAt, patch: { title: 'My draft' } })
   })
 
-  it.each(['title', 'prompt', 'timing', 'target'] as const)('retains a locally changed %s group and adopts untouched remote groups', (group) => {
+  it.each(['title', 'prompt', 'timing', 'target', 'model'] as const)('retains a locally changed %s group and adopts untouched remote groups', (group) => {
     const latest: ScheduleCatalogEntry = { ...task, title: 'Remote title', prompt: 'Remote prompt',
       kind: 'cron', expression: '0 10 * * *', timeZone: 'Asia/Shanghai',
-      target: { kind: 'new', create: { cwd: '/remote' } } }
+      target: { kind: 'new', create: { cwd: '/remote' } },
+      model: { provider: 'deepseek-account', model: 'deepseek-chat' } }
     const original = taskDraft(task)
     const local = { ...original,
       ...(group === 'title' ? { title: 'Local title' } : {}),
       ...(group === 'prompt' ? { prompt: 'Local prompt' } : {}),
       ...(group === 'timing' ? { frequency: 'daily' as const, dailyTime: '11:00' } : {}),
       ...(group === 'target' ? { target: 'new' as const, cwd: '/local' } : {}),
+      ...(group === 'model' ? { model: { provider: 'claude-code-oauth', model: 'claude-haiku-5-5', reasoningEffort: 'low' } } : {}),
     }
     const changes = taskDraftPatch(local, task)
     expect(taskDraftPatch(reapplyTaskDraft(local, latest, changes), latest)).toEqual(changes)
+  })
+
+  it('clears a local model edit when reapplying against a session-targeted revision', () => {
+    const latest: ScheduleCatalogEntry = { ...task, target: { kind: 'session', sessionId: targetSession } }
+    const local = { ...taskDraft(task), model: { provider: 'deepseek-account', model: 'deepseek-chat' } }
+    const changes = taskDraftPatch(local, task)
+    const reapplied = reapplyTaskDraft(local, latest, changes)
+    expect(reapplied.model).toBeUndefined()
+    expect(taskDraftPatch(reapplied, latest)).toEqual({})
   })
 
   it('replaces timing groups without mixing retained historical timing into a changed rule', () => {
@@ -1656,3 +1682,264 @@ function rruleOf(timing: import('@deepseek-ai/dsh-schedule/client').ScheduleTimi
   if (timing?.kind !== 'rrule') throw new Error('expected RRULE timing')
   return timing.rrule
 }
+
+describe('task model selection', () => {
+  const smallCatalog: ModelCatalog = {
+    default: { provider: 'deepseek-account', model: 'deepseek-chat' },
+    routableProviders: ['deepseek-account', 'claude-code-oauth'],
+    groups: [
+      {
+        id: 'claude-code-oauth', name: 'Claude Code',
+        models: [
+          {
+            id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5',
+            reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }] },
+          },
+          { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
+        ],
+      },
+      {
+        id: 'deepseek-account', name: 'DeepSeek Account',
+        models: [
+          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+          {
+            id: 'deepseek-reasoner', name: 'DeepSeek Reasoner',
+            reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'low' },
+          },
+        ],
+      },
+    ],
+    failures: [],
+  }
+  const largeCatalog: ModelCatalog = {
+    ...smallCatalog,
+    groups: [
+      smallCatalog.groups[0]!,
+      { id: 'custom-local', name: 'Local Models', models: [{ id: 'qwen-local', name: 'Qwen Local' }] },
+      { id: 'deepseek-official', name: 'DeepSeek Official', models: [{ id: 'deepseek-v3', name: 'DeepSeek V3' }] },
+      smallCatalog.groups[1]!,
+    ],
+  }
+
+  function openModelMenu(detail: HTMLElement): HTMLElement {
+    fireEvent.click(within(detail).getByRole('button', { name: new RegExp('^' + en['host.model'] + ' ') }))
+    return screen.getByRole('menu')
+  }
+
+  function openEffortMenu(detail: HTMLElement): HTMLElement {
+    fireEvent.click(within(detail).getByRole('button', { name: new RegExp('^' + en['host.effort'] + ' ') }))
+    return screen.getByRole('menu')
+  }
+
+  it('displays catalog names and edits, changes effort, and clears a task model', async () => {
+    const withModel: ScheduleCatalogEntry = {
+      ...task,
+      model: { provider: 'claude-code-oauth', model: 'claude-haiku-5-5', reasoningEffort: 'low' },
+    }
+    const h = mount([withModel], {
+      hostActions: hostActions({ loadModelCatalog: vi.fn(async () => smallCatalog) }),
+    })
+    const detail = openEdit()
+    await act(async () => { await Promise.resolve() })
+    expect(within(detail).getByRole('button', { name: `${en['host.model']} Claude Haiku 5.5` })).toBeDefined()
+    expect(within(detail).getByRole('button', { name: `${en['host.effort']} Low` })).toBeDefined()
+
+    // Re-selecting the current model or effort is a no-op.
+    openModelMenu(detail)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Claude Haiku 5.5' }))
+    openEffortMenu(detail)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Low' }))
+    expect(within(detail).getByRole('button', { name: en['rule.save'] }).hasAttribute('disabled')).toBe(true)
+
+    // Changing effort saves the updated model selection.
+    openEffortMenu(detail)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Medium' }))
+    await save(detail)
+    expect(h.props.hostActions.edit).toHaveBeenCalledWith({
+      id: task.id, action: 'update', expectedUpdatedAt: task.updatedAt,
+      patch: { model: { provider: 'claude-code-oauth', model: 'claude-haiku-5-5', reasoningEffort: 'medium' } },
+    })
+
+    // Clearing effort back to provider default omits reasoningEffort when defaultEffort is undefined.
+    openEffortMenu(detail)
+    fireEvent.click(screen.getByRole('menuitem', { name: en['host.effortDefault'] }))
+    await save(detail)
+    expect(h.props.hostActions.edit).toHaveBeenLastCalledWith({
+      id: task.id, action: 'update', expectedUpdatedAt: task.updatedAt,
+      patch: { model: { provider: 'claude-code-oauth', model: 'claude-haiku-5-5' } },
+    })
+
+    // Selecting a model without reasoning hides the Effort row.
+    openModelMenu(detail)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'DeepSeek Chat' }))
+    expect(within(detail).queryByRole('button', { name: new RegExp('^' + en['host.effort'] + ' ') })).toBeNull()
+    await save(detail)
+    expect(h.props.hostActions.edit).toHaveBeenLastCalledWith({
+      id: task.id, action: 'update', expectedUpdatedAt: task.updatedAt,
+      patch: { model: { provider: 'deepseek-account', model: 'deepseek-chat' } },
+    })
+
+    // Selecting Default model clears the stored model with null.
+    openModelMenu(detail)
+    fireEvent.click(screen.getByRole('menuitem', { name: en['host.modelDefault'] }))
+    await save(detail)
+    expect(h.props.hostActions.edit).toHaveBeenLastCalledWith({
+      id: task.id, action: 'update', expectedUpdatedAt: task.updatedAt,
+      patch: { model: null },
+    })
+  })
+
+  it('handles default efforts, unknown stored efforts, reasoningless models with effort, and unavailable models', async () => {
+    const withDefaultEffortModel: ScheduleCatalogEntry = {
+      ...task,
+      model: { provider: 'deepseek-account', model: 'deepseek-reasoner' },
+    }
+    const h = mount([withDefaultEffortModel], {
+      hostActions: hostActions({ loadModelCatalog: vi.fn(async () => smallCatalog) }),
+    })
+    const detail = openEdit()
+    await act(async () => { await Promise.resolve() })
+    expect(within(detail).getByRole('button', { name: `${en['host.effort']} Low` })).toBeDefined()
+
+    // Unknown stored effort stays visible and selected in the Effort menu.
+    h.update([{ ...task, model: { provider: 'claude-code-oauth', model: 'claude-haiku-5-5', reasoningEffort: 'max' } }])
+    expect(within(detail).getByRole('button', { name: `${en['host.effort']} max` })).toBeDefined()
+
+    // A catalog model without reasoning keeps a stored reasoningEffort visible on the Model label.
+    h.update([{ ...task, model: { provider: 'deepseek-account', model: 'deepseek-chat', reasoningEffort: 'high' } }])
+    expect(within(detail).getByRole('button', { name: `${en['host.model']} DeepSeek Chat · high` })).toBeDefined()
+
+    // An unavailable stored model still renders its raw route and stays selectable in the menu.
+    h.update([{ ...task, model: { provider: 'removed', model: 'legacy' } }])
+    expect(within(detail).getByRole('button', { name: `${en['host.model']} removed/legacy` })).toBeDefined()
+    const menu = openModelMenu(detail)
+    expect(within(menu).getByRole('menuitem', { name: 'removed/legacy' })).toBeDefined()
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'removed/legacy' }))
+    expect(within(detail).getByRole('button', { name: en['rule.save'] }).hasAttribute('disabled')).toBe(true)
+  })
+
+  it('sends the selected model on manual creation and omits it for Default model', async () => {
+    const h = mount([], {
+      hostActions: hostActions({ loadModelCatalog: vi.fn(async () => smallCatalog) }),
+    })
+    const modal = openManual()
+    await act(async () => { await Promise.resolve() })
+    fireEvent.change(within(modal).getByRole('textbox', { name: en['detail.name'] }), { target: { value: 'Daily brief' } })
+    fireEvent.change(within(modal).getByRole('textbox', { name: en['detail.instruction'] }), { target: { value: 'Summarize' } })
+    // Re-selecting Default model while already on Default model stays a no-op.
+    openModelMenu(modal)
+    fireEvent.click(screen.getByRole('menuitem', { name: en['host.modelDefault'] }))
+    expect(within(modal).getByRole('button', { name: `${en['host.model']} ${en['host.modelDefault']}` })).toBeDefined()
+
+    openModelMenu(modal)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Claude Haiku 5.5' }))
+    openEffortMenu(modal)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Low' }))
+    await act(async () => { fireEvent.click(within(modal).getByRole('button', { name: en['host.create'] })) })
+    expect(h.props.onCreateTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      model: { provider: 'claude-code-oauth', model: 'claude-haiku-5-5', reasoningEffort: 'low' },
+    }))
+  })
+
+  it('keeps session-targeted models read-only, loads when retargeting, and clears leftover model on edit', async () => {
+    const loadModelCatalog = vi.fn(async () => smallCatalog)
+    const sessionTask: ScheduleCatalogEntry = {
+      ...task,
+      target: { kind: 'session', sessionId: targetSession },
+      model: { provider: 'deepseek-account', model: 'deepseek-chat' },
+    }
+    const h = mount([sessionTask], { hostActions: hostActions({ loadModelCatalog }) })
+    const detail = openEdit()
+    expect(loadModelCatalog).not.toHaveBeenCalled()
+    expect(within(detail).getByText(en['host.modelSession'])).toBeDefined()
+
+    // Editing another field on a session task that still has a leftover model clears model with null.
+    fireEvent.change(within(detail).getByRole('textbox', { name: en['detail.name'] }), { target: { value: 'Renamed' } })
+    await save(detail)
+    expect(h.props.hostActions.edit).toHaveBeenLastCalledWith({
+      id: task.id, action: 'update', expectedUpdatedAt: task.updatedAt,
+      patch: { title: 'Renamed', model: null },
+    })
+
+    // Switching target to new_once loads models; picking a model then switching back to session clears it.
+    fireEvent.click(within(detail).getByRole('textbox', { name: en['detail.name'] }))
+    fireEvent.change(within(detail).getByRole('textbox', { name: en['detail.name'] }), { target: { value: task.title } })
+    fireEvent.click(within(detail).getByRole('button', { name: new RegExp('^' + en['host.target'] + ' ') }))
+    fireEvent.click(screen.getByRole('menuitem', { name: new RegExp('^' + en['host.targetNewOnce']) }))
+    await act(async () => { await Promise.resolve() })
+    expect(loadModelCatalog).toHaveBeenCalledTimes(1)
+    openModelMenu(detail)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'DeepSeek Chat' }))
+    fireEvent.click(within(detail).getByRole('button', { name: new RegExp('^' + en['host.target'] + ' ') }))
+    fireEvent.click(screen.getByRole('menuitem', { name: en['host.currentConversation'] }))
+    expect(within(detail).getByText(en['host.modelSession'])).toBeDefined()
+    expect(within(detail).getByRole('button', { name: en['rule.save'] }).hasAttribute('disabled')).toBe(true)
+
+    // Switching back again while catalog is already loaded keeps catalog and triggers a background refresh.
+    fireEvent.click(within(detail).getByRole('button', { name: new RegExp('^' + en['host.target'] + ' ') }))
+    fireEvent.click(screen.getByRole('menuitem', { name: new RegExp('^' + en['host.targetNewOnce']) }))
+    await act(async () => { await Promise.resolve() })
+    expect(loadModelCatalog).toHaveBeenCalledTimes(2)
+    expect(within(detail).getByRole('button', { name: `${en['host.model']} ${en['host.modelDefault']}` })).toBeDefined()
+  })
+
+  it('shows loading, empty, error with retry, and ignores late catalog responses after unmount', async () => {
+    const pending = Promise.withResolvers<ModelCatalog | undefined>()
+    const loadModelCatalog = vi.fn<HostTaskActions['loadModelCatalog']>()
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ default: { provider: 'deepseek', model: 'deepseek-chat' }, routableProviders: [], groups: [], failures: [] })
+    const h = mount([task], { hostActions: hostActions({ loadModelCatalog }) })
+    const detail = openEdit()
+    let menu = openModelMenu(detail)
+    expect(within(menu).getByRole('menuitem', { name: en['host.modelsLoading'] }).hasAttribute('disabled')).toBe(true)
+
+    // Unmounting before resolve ignores late settlement cleanly.
+    h.view.unmount()
+    await act(async () => { pending.resolve(smallCatalog); await pending.promise })
+
+    // Remount into an error state; opening the menu retries, and a second failure shows the header error.
+    const h2 = mount([task], { hostActions: hostActions({ loadModelCatalog }) })
+    const detail2 = openEdit()
+    await act(async () => { await Promise.resolve() })
+    expect(loadModelCatalog).toHaveBeenCalledTimes(2)
+    menu = openModelMenu(detail2)
+    expect(loadModelCatalog).toHaveBeenCalledTimes(3)
+    await act(async () => { await Promise.resolve() })
+    menu = screen.getByRole('menu')
+    expect(within(menu).getByRole('alert').textContent).toContain(en['host.modelsError'])
+    fireEvent.click(within(menu).getByRole('button', { name: en['list.retry'] }))
+    await act(async () => { await Promise.resolve() })
+    expect(within(screen.getByRole('menu')).getByRole('menuitem', { name: en['host.modelsEmpty'] }).hasAttribute('disabled')).toBe(true)
+    h2.view.unmount()
+  })
+
+  it('orders providers and filters large model catalogs with search', async () => {
+    mount([task], {
+      hostActions: hostActions({ loadModelCatalog: vi.fn(async () => largeCatalog) }),
+    })
+    const detail = openEdit()
+    await act(async () => { await Promise.resolve() })
+    const menu = openModelMenu(detail)
+    const groups = Array.from(menu.querySelectorAll('[role="presentation"]'))
+      .filter(node => node.children.length === 0)
+      .map(node => node.textContent)
+    expect(groups).toEqual(['DeepSeek Account', 'DeepSeek Official', 'Claude Code', 'Local Models'])
+
+    const search = within(menu).getByRole<HTMLInputElement>('searchbox', { name: en['host.modelSearch'] })
+    fireEvent.change(search, { target: { value: 'haiku' } })
+    expect(within(menu).getAllByRole('menuitem').map(item => item.textContent)).toEqual(['Claude Haiku 5.5'])
+
+    fireEvent.change(search, { target: { value: 'default' } })
+    expect(within(menu).getAllByRole('menuitem').map(item => item.textContent)).toEqual([en['host.modelDefault']])
+
+    fireEvent.change(search, { target: { value: 'zzz' } })
+    expect(within(menu).getByRole('menuitem', { name: en['host.modelNoResults'] }).hasAttribute('disabled')).toBe(true)
+
+    fireEvent.keyDown(search, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    const reopened = openModelMenu(detail)
+    expect(within(reopened).getByRole<HTMLInputElement>('searchbox', { name: en['host.modelSearch'] }).value).toBe('')
+  })
+})

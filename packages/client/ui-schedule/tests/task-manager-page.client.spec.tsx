@@ -186,6 +186,9 @@ function mount(
       edit: vi.fn<HostTaskActions['edit']>(async () => 'saved'),
       run: vi.fn<HostTaskActions['run']>(async () => 'queued'),
       loadNewSessionInterval: vi.fn<HostTaskActions['loadNewSessionInterval']>(async () => 7200),
+      loadModelCatalog: vi.fn<HostTaskActions['loadModelCatalog']>(async () => ({
+        default: { provider: 'deepseek', model: 'deepseek-chat' }, routableProviders: [], groups: [], failures: [],
+      })),
     },
     t: makeTranslate(dictionary),
     ...overrides,

@@ -3,6 +3,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 're
 import type { ReactNode } from 'react'
 import clsx from 'clsx'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-remotes/client'
 import type { ScheduleCatalogEntry, ScheduleCreateRequest, ScheduleEditRequest, ScheduleId } from '@deepseek-ai/dsh-schedule/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -50,6 +51,8 @@ export interface HostTaskActions {
   readonly run: (id: ScheduleId) => Promise<'queued' | { readonly failed: HostRunFailure }>
   /** Read the configured minimum new-conversation interval; undefined means the read failed. */
   readonly loadNewSessionInterval: () => Promise<number | undefined>
+  /** Read the Host's advertised model catalog; undefined means the read failed. */
+  readonly loadModelCatalog: () => Promise<ModelCatalog | undefined>
 }
 
 /** The two views of one task's detail: its rule, or its saved delivery records. */
@@ -215,6 +218,18 @@ function TaskDetailView(props: TaskDetailProps): ReactNode {
     ? JSON.stringify(draft) !== JSON.stringify({ ...initial, cwd: initial.cwd || projects.defaultCwd }) : storedDirty
   const issue = dirty ? taskDraftIssue(draft, changes) : undefined
   const valid = issue === undefined
+  const [modelCatalog, setModelCatalog] = useState<'idle' | 'loading' | 'error' | ModelCatalog>('idle')
+  const [modelAttempt, setModelAttempt] = useState(0)
+  const needsModels = draft.target !== 'session'
+  useEffect(() => {
+    if (!needsModels) return
+    let active = true
+    setModelCatalog(current => typeof current === 'object' ? current : 'loading')
+    void hostActions.loadModelCatalog().then((catalog) => {
+      if (active) setModelCatalog(catalog ?? 'error')
+    })
+    return () => { active = false }
+  }, [hostActions.loadModelCatalog, needsModels, modelAttempt])
   const [actionPending, setPending] = useState<'toggle' | 'run' | 'delete' | null>(null)
   const [actionFailure, setFailure] = useState<HostEditFailure | HostRunFailure | null>(null)
   const saving = cached?.pending === true
@@ -274,7 +289,8 @@ function TaskDetailView(props: TaskDetailProps): ReactNode {
     const existingBase = base as ScheduleCatalogEntry
     const outcome = task === undefined
       ? await props.onCreateTask({ title: draft.title.trim(), prompt: draft.prompt.trim(),
-        timing: timingFromDraft(draft, true), target: draftTarget(draft) })
+        timing: timingFromDraft(draft, true), target: draftTarget(draft),
+        ...(draft.model === undefined ? {} : { model: draft.model }) })
       : await hostActions.edit({ id: task.id, action: 'update', patch: taskDraftPatch(draft, existingBase, true),
         expectedUpdatedAt: existingBase.updatedAt ?? null })
     if (outcome === 'saved' || 'created' in outcome) {
@@ -389,7 +405,8 @@ function TaskDetailView(props: TaskDetailProps): ReactNode {
             : failure !== null && <p className={css.saveFailure} role="alert">{t(failure)}</p>}
           <TaskEditorFields draft={draft} onChange={setDraft}
             disabled={pending || executionActive || deletingTask} held={actionHold}
-            projects={projects} original={base} t={t} />
+            projects={projects} original={base} modelCatalog={modelCatalog}
+            onRetryModels={() => { setModelAttempt(value => value + 1) }} t={t} />
           {draft.target === 'new'
             && <NewSessionLimit load={hostActions.loadNewSessionInterval} t={t} />}
           {failure === null && issue !== undefined && issue !== 'incomplete'

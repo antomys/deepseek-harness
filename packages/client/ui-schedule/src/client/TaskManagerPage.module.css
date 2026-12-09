@@ -931,6 +931,29 @@
   white-space: nowrap;
 }
 
+/* A value shown without a menu, such as the linked session's model, keeps the menu value's type. */
+.ruleReadonly {
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.modelMenu.modelMenu {
+  min-width: min(240px, calc(100vw - 48px));
+  max-height: min(420px, calc(100dvh - 48px));
+}
+
+.modelMenuError {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px;
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
 .zoneSearch {
   box-sizing: border-box;
   width: 100%;

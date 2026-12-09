@@ -4,7 +4,7 @@ import { useId, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { ScheduleCatalogEntry, SchedulePatch, ScheduleTargetRequest } from '@deepseek-ai/dsh-schedule/client'
+import type { ScheduleCatalogEntry, ScheduleModelSelection, SchedulePatch, ScheduleTargetRequest } from '@deepseek-ai/dsh-schedule/client'
 import { Cron, RRule } from '@deepseek-ai/dsh-util-time'
 import clsx from 'clsx'
 import { DEFAULT_WORKSPACE_DIRECTORY, workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
@@ -13,7 +13,7 @@ import { ClockPicker } from './ClockPicker.tsx'
 import { DatePicker } from './DatePicker.tsx'
 import { defaultTiming, rruleFromDraft, timingFromDraft, timingFromRecord } from './editor-timing.ts'
 import type { FrequencyPreset, TimingDraft } from './editor-timing.ts'
-import { RuleSelectRow, RuleZoneRow } from './RuleSelectRow.tsx'
+import { RuleModelRow, RuleSelectRow, RuleZoneRow, type ModelCatalogLoad } from './RuleSelectRow.tsx'
 import { formatScheduleFrequency, zoneLabel } from './schedule-format.ts'
 import type { FrequencyZone } from './schedule-format.ts'
 import { RuleStepper, RuleWeekdayRow } from './TaskRuleControls.tsx'
@@ -28,6 +28,11 @@ export interface TaskEditorDraft extends TimingDraft {
   readonly target: 'session' | 'new_once' | 'new'
   readonly sessionId: string
   readonly cwd: string
+  readonly model: ScheduleModelSelection | undefined
+}
+
+function sameModel(left: ScheduleModelSelection | undefined, right: ScheduleModelSelection | undefined): boolean {
+  return left?.provider === right?.provider && left?.model === right?.model && left?.reasoningEffort === right?.reasoningEffort
 }
 
 /** Registered Workspaces offered as the directory of a created Session. */
@@ -47,7 +52,7 @@ export function projectChoices(workspaces: WorkspaceSnapshot['items'], defaultNa
 
 /** Initialize a new task without creating or activating a Session. */
 export function newTaskDraft(): TaskEditorDraft {
-  return { ...defaultTiming(), title: '', prompt: '', target: 'new_once', sessionId: '', cwd: '' }
+  return { ...defaultTiming(), title: '', prompt: '', target: 'new_once', sessionId: '', cwd: '', model: undefined }
 }
 
 /** Seed an edit without normalizing unsupported stored rules. */
@@ -56,6 +61,7 @@ export function taskDraft(task: ScheduleCatalogEntry): TaskEditorDraft {
     ...timingFromRecord(task), title: task.title, prompt: task.prompt,
     target: task.target.kind, sessionId: task.target.kind === 'session' ? task.target.sessionId : '',
     cwd: task.target.kind === 'session' ? '' : task.target.create.cwd ?? '',
+    model: task.target.kind === 'session' ? undefined : task.model,
   }
 }
 
@@ -89,24 +95,33 @@ export function taskDraftPatch(draft: TaskEditorDraft, original: ScheduleCatalog
   const seeded = taskDraft(original)
   const timingChanged = JSON.stringify(timingFromDraft(draft)) !== JSON.stringify(timingFromDraft(seeded))
   const targetChanged = draft.target !== seeded.target || draft.sessionId !== seeded.sessionId || draft.cwd !== seeded.cwd
-  return {
+  const modelChanged = !sameModel(draft.model, seeded.model)
+  const patch: SchedulePatch = {
     ...(draft.title.trim() === seeded.title.trim() ? {} : { title: draft.title.trim() }),
     ...(draft.prompt.trim() === seeded.prompt.trim() ? {} : { prompt: draft.prompt.trim() }),
     ...(timingChanged ? { timing: timingFromDraft(draft, intervalFromNow) } : {}),
     ...(targetChanged ? { target: draftTarget(draft, original) } : {}),
+    ...(modelChanged ? { model: draft.model ?? null } : {}),
   }
+  // A new_once task that ran once moved to `session` while keeping a stored model; clear it on any save.
+  if (!modelChanged && Object.keys(patch).length > 0 && original.model !== undefined && !sameModel(draft.model, original.model)) {
+    return { ...patch, model: null }
+  }
+  return patch
 }
 
 /** Reapply changed field groups only after the user chooses to review a newer revision. */
 export function reapplyTaskDraft(draft: TaskEditorDraft, latest: ScheduleCatalogEntry, changes: SchedulePatch): TaskEditorDraft {
-  const { title, prompt, target, sessionId, cwd, ...timing } = draft
+  const { title, prompt, target, sessionId, cwd, model, ...timing } = draft
   const { title: latestTitle, prompt: latestPrompt, target: latestTarget,
-    sessionId: latestSessionId, cwd: latestCwd, ...latestTiming } = taskDraft(latest)
+    sessionId: latestSessionId, cwd: latestCwd, model: latestModel, ...latestTiming } = taskDraft(latest)
+  const nextTarget = changes.target === undefined ? latestTarget : target
   return {
     ...(changes.timing === undefined ? latestTiming : timing),
     title: changes.title === undefined ? latestTitle : title,
     prompt: changes.prompt === undefined ? latestPrompt : prompt,
     ...(changes.target === undefined ? { target: latestTarget, sessionId: latestSessionId, cwd: latestCwd } : { target, sessionId, cwd }),
+    model: nextTarget === 'session' ? undefined : changes.model === undefined ? latestModel : model,
   }
 }
 
@@ -126,13 +141,15 @@ export function draftTarget(draft: TaskEditorDraft, original?: ScheduleCatalogEn
  * @param props.disabled - whether the fields reject input.
  * @param props.held - whether a disabled state keeps the enabled look because it lasts only one brief request.
  */
-export function TaskEditorFields({ draft, onChange, projects, disabled, held, original, t }: {
+export function TaskEditorFields({ draft, onChange, projects, disabled, held, original, modelCatalog, onRetryModels, t }: {
   readonly draft: TaskEditorDraft
   readonly onChange: (draft: TaskEditorDraft) => void
   readonly projects: ProjectChoices
   readonly disabled: boolean
   readonly held: boolean
   readonly original?: ScheduleCatalogEntry | undefined
+  readonly modelCatalog: ModelCatalogLoad
+  readonly onRetryModels: () => void
   readonly t: PropsLocale<'schedule.manager'>['t']
 }): ReactNode {
   const [dateOpen, setDateOpen] = useState(false)
@@ -183,11 +200,17 @@ export function TaskEditorFields({ draft, onChange, projects, disabled, held, or
         ]}
         onChange={(value) => { change({ target: value as TaskEditorDraft['target'],
           sessionId: value === 'session' ? currentSessionId : draft.sessionId,
-          cwd: value === 'session' ? '' : draft.target === 'session' ? projects.defaultCwd : draft.cwd }) }} />
+          cwd: value === 'session' ? '' : draft.target === 'session' ? projects.defaultCwd : draft.cwd,
+          ...(value === 'session' ? { model: undefined } : {}) }) }} />
       {draft.target !== 'session' && <RuleSelectRow label={t('host.project')} value={draft.cwd} disabled={disabled}
         current={projects.items.find(choice => choice.value === draft.cwd)?.label ?? (draft.cwd || t('host.ungrouped'))}
         listClassName={css.workspaceMenu} items={workspaceItems.length === 0 ? [{ id: '', label: t('host.ungrouped'), disabled: true }]
           : workspaceItems} onChange={(cwd) => { change({ cwd }) }} />}
+      {draft.target === 'session' ? <div className={css.ruleRow}>
+        <span className={css.ruleLabel}>{t('host.model')}</span>
+        <span className={clsx(css.ruleValueFace, css.ruleReadonly)}><span className={css.ruleCurrent} title={t('host.modelSession')}>{t('host.modelSession')}</span></span>
+      </div> : <RuleModelRow value={draft.model} catalog={modelCatalog} disabled={disabled}
+        onChange={(model) => { change({ model }) }} onRetry={onRetryModels} t={t} />}
     </div>
     <section className={css.editorField} aria-label={t('rule.title')}><h3>{t('rule.title')}</h3><div className={css.ruleRows}>
       <RuleSelectRow label={t('rule.repeat')} value={frequencyValue} disabled={disabled} items={frequencyItems}

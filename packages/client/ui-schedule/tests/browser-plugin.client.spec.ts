@@ -77,6 +77,7 @@ function sidebarStubs(): SidebarStubs {
 
 interface RemoteStubInput {
   schedule?: object
+  session?: object
   $on: (event: 'schedule/changed', listener: () => void) => () => void
 }
 
@@ -103,6 +104,7 @@ async function baseContext(
   new RemoteStub(ctx, remote.$on)
   await ctx.plugin({ apply(provider: Context) {
     provider.provide('remote.schedule', (remote.schedule ?? {}) as never)
+    provider.provide('remote.session', (remote.session ?? {}) as never)
   } }).await()
   ctx.provide('uiWorkspace', { openSession: vi.fn(), startSession: vi.fn() } as never)
   ctx.provide('sidebarRightTabs', { register: sidebar.register } as never)
@@ -203,9 +205,34 @@ describe('ui-schedule browser half', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('reads the Host model catalog and contains Remote and transport failures', async () => {
+    const catalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: ['deepseek'],
+      groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] }],
+      failures: [],
+    }
+    const modelCatalog = vi.fn()
+      .mockResolvedValueOnce({ ok: true, value: catalog })
+      .mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/internal', 'Unavailable', {}) })
+      .mockRejectedValueOnce(new Error('Disconnected'))
+    const ctx = await baseContext({ session: { modelCatalog }, $on: () => () => {} })
+    try {
+      const owner = ctx.slots.register({ name: 'root', children: { main: { kind: 'keyed', scope: 'root' } } } as never, Empty)
+      try {
+        await ctx.plugin({ inject: [...inject], apply }).await()
+        const face = injectedFace(ctx.slots.entries('main')[0]!, undefined as never) as TaskManagerInjected
+        await expect(face.hostActions.loadModelCatalog()).resolves.toEqual(catalog)
+        await expect(face.hostActions.loadModelCatalog()).resolves.toBeUndefined()
+        await expect(face.hostActions.loadModelCatalog()).resolves.toBeUndefined()
+        expect(modelCatalog).toHaveBeenCalledTimes(3)
+      } finally { owner() }
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('declares only the services used by registration', () => {
     expect(inject).toEqual([
-      'slots', 'locale', 'remote', 'remote.schedule', 'conversation', 'uiConversation', 'uiWorkspace', 'sessions',
+      'slots', 'locale', 'remote', 'remote.schedule', 'remote.session', 'conversation', 'uiConversation', 'uiWorkspace', 'sessions',
       'workspaces', 'sidebarRightTabs', 'sidebarRight', 'remoteAccess',
     ])
   })
